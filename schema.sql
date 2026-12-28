@@ -1,5 +1,5 @@
 -- =====================================================================
---  Central de Relatórios e Normas — schema.sql
+--  Central de Relatórios e Normas — schema.sql (versão 2.0)
 --  Execute este script inteiro no SQL Editor do Supabase (pode ser
 --  executado mais de uma vez com segurança: ele é idempotente).
 -- =====================================================================
@@ -56,6 +56,19 @@ create table if not exists public.modelos (
 
 create index if not exists modelos_user_updated_idx
   on public.modelos (user_id, updated_at desc);
+
+-- v2: categoria do modelo (REDS, BOS, RAT, Ofício, Artigo, Aula, Sinopse, Release...)
+alter table public.modelos add column if not exists categoria text not null default 'Outro';
+do $$
+begin
+  if not exists (select 1 from pg_constraint where conname = 'modelos_categoria_tamanho') then
+    alter table public.modelos
+      add constraint modelos_categoria_tamanho check (char_length(btrim(categoria)) between 1 and 60);
+  end if;
+end;
+$$;
+create index if not exists modelos_user_categoria_idx
+  on public.modelos (user_id, categoria);
 
 drop trigger if exists modelos_set_updated_at on public.modelos;
 create trigger modelos_set_updated_at
@@ -217,5 +230,8 @@ create policy "normas_update_proprias" on public.normas
   for update to authenticated using ((select auth.uid()) = user_id) with check ((select auth.uid()) = user_id);
 create policy "normas_delete_proprias" on public.normas
   for delete to authenticated using ((select auth.uid()) = user_id);
+
+-- Atualiza o cache da API para reconhecer colunas novas imediatamente
+notify pgrst, 'reload schema';
 
 -- Fim do script.

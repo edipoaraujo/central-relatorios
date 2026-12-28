@@ -529,7 +529,8 @@ input[type="search"]::-webkit-search-cancel-button { cursor: pointer; }
 
 .table-wrap {
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
-  overflow: hidden; box-shadow: var(--shadow-sm);
+  overflow-x: auto; box-shadow: var(--shadow-sm);
+  -webkit-overflow-scrolling: touch;
 }
 .table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
 .table th, .table td { padding: 12px 14px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--border); }
@@ -539,9 +540,13 @@ input[type="search"]::-webkit-search-cancel-button { cursor: pointer; }
 }
 .table tbody tr:last-child td { border-bottom: none; }
 .table tbody tr:hover { background: var(--surface-2); }
-.table .col-assunto { min-width: 240px; overflow-wrap: anywhere; }
-.table .col-num { font-weight: 650; white-space: nowrap; }
-.table .col-vig { font-size: 0.82rem; color: var(--text-2); white-space: nowrap; }
+.table .col-tipo { width: 13%; min-width: 100px; }
+.table .col-num { width: 17%; min-width: 120px; font-weight: 650; overflow-wrap: anywhere; }
+.table .col-assunto { min-width: 200px; overflow-wrap: anywhere; white-space: pre-line; }
+.table .col-vig { width: 14%; min-width: 120px; font-size: 0.82rem; color: var(--text-2); }
+.table .col-sit { width: 1%; white-space: nowrap; }
+.table .col-acoes { width: 1%; white-space: nowrap; }
+.table .vence { display: block; margin-top: 4px; }
 .ta-right { text-align: right !important; }
 .row-actions { display: inline-flex; gap: 2px; justify-content: flex-end; }
 
@@ -560,6 +565,7 @@ input[type="search"]::-webkit-search-cancel-button { cursor: pointer; }
 .norma-card .vig { font-size: 0.82rem; color: var(--muted); }
 .norma-card .card-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: auto; padding-top: 10px; border-top: 1px solid var(--border); }
 .manual-tag { font-size: 0.75rem; color: var(--danger-text); font-weight: 600; }
+.badge-warning { background: var(--warning-soft); color: var(--warning-text); }
 
 /* Tooltip simples (usado no botão de link desabilitado) */
 .tooltip-wrap { position: relative; display: inline-flex; }
@@ -700,17 +706,6 @@ input[type="search"]::-webkit-search-cancel-button { cursor: pointer; }
   .grid-3 { grid-template-columns: 1fr 1fr; }
   .grid-3 .field:last-child { grid-column: 1 / -1; }
 
-  /* Tabela de normas vira lista empilhada */
-  .table thead { display: none; }
-  .table, .table tbody, .table tr, .table td { display: block; width: 100%; }
-  .table tr { padding: 12px 14px; border-bottom: 1px solid var(--border); }
-  .table tbody tr:last-child { border-bottom: none; }
-  .table td { border: none; padding: 4px 0; }
-  .table td::before {
-    content: attr(data-label); display: block; font-size: 0.7rem; font-weight: 700;
-    text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted);
-  }
-  .table td.ta-right { text-align: left !important; padding-top: 8px; }
   .table td.ta-right::before { display: none; }
   .table .col-vig { white-space: normal; }
 }
@@ -743,4 +738,100 @@ input[type="search"]::-webkit-search-cancel-button { cursor: pointer; }
 @media print {
   .topbar, .sidebar, .toolbar, .actions, .toasts { display: none !important; }
   .main { padding: 0; }
+  body.print-modal #app-view, body.print-modal .modal-backdrop, body.print-modal .modal-head .btn-icon,
+  body.print-modal .modal-foot, body.print-modal .toasts, body.print-modal .ai-popover, body.print-modal .ctx-menu { display: none !important; }
+  body.print-modal { background: #fff; color: #000; }
+  body.print-modal .modal { position: static; display: block; padding: 0; }
+  body.print-modal .modal-panel { max-width: none !important; max-height: none; border: none; box-shadow: none; border-radius: 0; animation: none; background: #fff; }
+  body.print-modal .modal-body { overflow: visible; padding: 0; }
+  body.print-modal .modal-head { border: none; padding: 0 0 10px; }
+  body.print-modal .view-text { border: none; padding: 0; background: #fff; color: #000; text-align: justify; }
+  body.print-modal .view-meta { background: #fff; color: #000; }
 }
+
+/* ==========================================================================
+   v2 — novos componentes
+   ========================================================================== */
+
+/* Menu de ações (⋯ / Baixar) */
+.ctx-menu {
+  position: absolute; z-index: 95; min-width: 220px; padding: 6px;
+  background: var(--surface); border: 1px solid var(--border-strong); border-radius: 12px;
+  box-shadow: var(--shadow-lg); animation: pop-in 0.14s var(--ease);
+  display: grid; gap: 2px;
+}
+.ctx-item {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  padding: 9px 10px; border: none; border-radius: 8px; background: transparent;
+  color: var(--text); font-size: 0.9rem; font-weight: 550; text-align: left;
+}
+.ctx-item:hover, .ctx-item:focus-visible { background: var(--surface-3); }
+.ctx-item.danger { color: var(--danger-text); }
+.ctx-item.danger:hover { background: var(--danger-soft); }
+.ctx-sep { height: 1px; background: var(--border); margin: 4px 2px; }
+
+/* Campos {{ }} */
+.ph-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  padding: 8px 12px; border-radius: var(--radius-sm);
+  background: var(--accent-soft); color: var(--accent-text); font-size: 0.86rem; font-weight: 600;
+}
+.ph-bar .btn { margin-left: auto; }
+.ph-grid { display: grid; gap: 2px; }
+.ph-grid .field { margin-bottom: 10px; }
+.ph-intro { color: var(--text-2); font-size: 0.9rem; margin-bottom: 14px; }
+code.ph { font-family: var(--mono); font-size: 0.82em; padding: 1px 5px; border-radius: 5px; background: var(--surface-3); color: var(--accent-text); }
+
+/* Editor: modo tela cheia */
+.editor-tools { display: flex; align-items: center; gap: 10px; }
+body.editor-focus { overflow: hidden; }
+body.editor-focus #rel-form-card {
+  position: fixed; inset: 0; z-index: 80; border-radius: 0; overflow-y: auto;
+  padding: 20px max(20px, calc((100vw - 1100px) / 2)); box-shadow: none; border: none;
+}
+body.editor-focus #rel-form-card .textarea.editor { min-height: calc(100vh - 330px); }
+
+/* Categorias de modelo */
+.cat-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.cat-chips .chip { min-height: 28px; font-size: 0.8rem; padding: 0 10px; }
+
+/* Galeria de modelos prontos */
+.gal-toolbar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+.gal-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
+.gal-card {
+  display: flex; flex-direction: column; gap: 8px; padding: 14px;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2);
+}
+.gal-card h4 { font-size: 0.98rem; }
+.gal-card p { font-size: 0.84rem; color: var(--text-2); }
+.gal-card .gal-secs { font-size: 0.76rem; color: var(--muted); }
+.gal-card .btn { margin-top: auto; }
+.gal-note { margin-top: 14px; font-size: 0.8rem; color: var(--muted); }
+
+.sidebar-foot { padding: 18px 12px 6px; font-size: 0.75rem; color: var(--muted); }
+.toolbar .select.sm { min-width: 150px; }
+
+/* Tabela de normas: abaixo de 1280px vira grade (nada fica cortado) */
+@media (max-width: 1279px) {
+  .table thead { display: none; }
+  .table, .table tbody { display: block; width: 100%; }
+  .table tr {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px 16px;
+    padding: 14px 16px; border-bottom: 1px solid var(--border);
+  }
+  .table tbody tr:last-child { border-bottom: none; }
+  .table td { display: block; border: none; padding: 0; width: auto !important; min-width: 0 !important; white-space: normal !important; }
+  .table td::before {
+    content: attr(data-label); display: block; font-size: 0.7rem; font-weight: 700;
+    text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); margin-bottom: 2px;
+  }
+  .table td.col-assunto { grid-column: 1 / -1; order: 5; }
+  .table td.col-acoes { grid-column: 1 / -1; order: 6; text-align: left !important; padding-top: 4px; }
+  .table td.col-acoes::before { display: none; }
+}
+@media (max-width: 640px) {
+  .table tr { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+#rel-ph-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ph-bar .btn { margin-left: 0; flex: none; }
+.ph-grid .label::first-letter { text-transform: uppercase; }

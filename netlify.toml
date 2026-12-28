@@ -65,3 +65,9 @@
   for = "/*.css"
   [headers.values]
     Cache-Control = "no-cache"
+
+[[redirects]]
+  from = "/migration-v2.sql"
+  to = "/index.html"
+  status = 404
+  force = true

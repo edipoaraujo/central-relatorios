@@ -17,6 +17,12 @@
     'Boletim Técnico', 'Diretriz', 'Instrução Conjunta', 'Memorando', 'Manual Técnico-Profissional',
     'Nota Técnica', 'Ofício', 'Instrução de Corregedoria', 'Lei Federal', 'Lei Estadual',
   ];
+  const CATEGORIAS_PADRAO = [
+    'REDS', 'BOS', 'RAT', 'Relatório', 'Relatório Técnico', 'Ofício', 'Memorando', 'Requerimento',
+    'Parecer', 'Artigo', 'Aula', 'Sinopse', 'Resumo', 'Release', 'Texto', 'Outro',
+  ];
+  const CATEGORIAS_DESTAQUE = ['REDS', 'BOS', 'RAT', 'Ofício', 'Memorando', 'Artigo', 'Aula', 'Sinopse', 'Release'];
+  const MIGRATION_MSG = 'O banco de dados ainda não foi atualizado para a versão 2. Execute o arquivo migration-v2.sql no SQL Editor do Supabase.';
   const SECTIONS = ['rel-form', 'rel-list', 'mod-form', 'mod-list', 'normas'];
   const AI_LIMITS = { corrigir: 15000, reescrever: 8000 };
 
@@ -158,6 +164,151 @@
     } catch { return false; }
   }
 
+  function downloadBlob(parts, type, filename) {
+    const blob = new Blob(parts, { type });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+
+  /** Converte texto em RTF (abre no Word, LibreOffice e Google Docs sem perder acentos). */
+  function rtfEscape(text) {
+    let out = '';
+    for (const ch of normalizeNewlines(text)) {
+      const c = ch.codePointAt(0);
+      if (ch === '\\' || ch === '{' || ch === '}') out += `\\${ch}`;
+      else if (ch === '\n') out += '\\par\n';
+      else if (ch === '\t') out += '\\tab ';
+      else if (c > 0xffff) {
+        const hi = Math.floor((c - 0x10000) / 0x400) + 0xd800;
+        const lo = ((c - 0x10000) % 0x400) + 0xdc00;
+        out += `\\u${hi - 65536}?\\u${lo - 65536}?`;
+      } else if (c > 127) out += `\\u${c > 32767 ? c - 65536 : c}?`;
+      else out += ch;
+    }
+    return out;
+  }
+
+  /** Converte "2026-12-28" em número de dias desde hoje (negativo = passado). */
+  function daysFromToday(isoDate) {
+    if (!isoDate) return null;
+    const [y, m, d] = String(isoDate).slice(0, 10).split('-').map(Number);
+    const t = new Date();
+    const today = Date.UTC(t.getFullYear(), t.getMonth(), t.getDate());
+    return Math.round((Date.UTC(y, m - 1, d) - today) / 86400000);
+  }
+
+  /* ---------- Campos preenchíveis {{ }} ---------- */
+  const PH_RE = /\{\{\s*([^{}\n]{1,60}?)\s*\}\}/g;
+
+  function findPlaceholders(text) {
+    const out = [];
+    const seen = new Set();
+    String(text || '').replace(PH_RE, (_, name) => {
+      const k = norm(name.trim());
+      if (!seen.has(k)) { seen.add(k); out.push(name.trim()); }
+      return _;
+    });
+    return out;
+  }
+
+  function autoPlaceholderValue(name) {
+    const k = norm(name).replace(/\s+/g, ' ').trim();
+    const d = new Date();
+    if (['data', 'data de hoje', 'data atual', 'hoje'].includes(k)) return d.toLocaleDateString('pt-BR');
+    if (['hora', 'horario', 'hora atual'].includes(k)) return d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+    if (['data por extenso', 'data extenso'].includes(k)) return d.toLocaleDateString('pt-BR', { day: 'numeric', month: 'long', year: 'numeric' });
+    if (k === 'ano') return String(d.getFullYear());
+    return '';
+  }
+
+  function fillPlaceholders(text, values) {
+    return String(text || '').replace(PH_RE, (all, name) => {
+      const v = values[norm(name.trim())];
+      return v ? v : all;
+    });
+  }
+
+  /** Abre um formulário com um campo para cada {{marcador}}. Resolve com {chave: valor}. */
+  function placeholderDialog(names, { title = 'Preencher campos do modelo' } = {}) {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (v) => { if (!done) { done = true; resolve(v); } };
+      const form = document.createElement('form');
+      form.noValidate = true;
+      form.innerHTML = `
+        <p class="ph-intro">Preencha os campos abaixo. Os que ficarem em branco continuam marcados no texto como <code class="ph">{{campo}}</code> para você completar depois.</p>
+        <div class="ph-grid">
+          ${names.map((n, i) => `
+            <div class="field">
+              <label class="label" for="ph-${i}">${esc(n)}</label>
+              <input class="input" id="ph-${i}" data-ph="${esc(norm(n))}" value="${esc(autoPlaceholderValue(n))}" maxlength="500" autocomplete="off" ${i === 0 ? 'data-autofocus' : ''}>
+            </div>`).join('')}
+        </div>`;
+      const collect = () => {
+        const values = {};
+        $$('input[data-ph]', form).forEach((inp) => { if (inp.value.trim()) values[inp.dataset.ph] = inp.value.trim(); });
+        return values;
+      };
+      const apply = () => { finish(collect()); closeModal(); };
+      form.addEventListener('submit', (e) => { e.preventDefault(); apply(); });
+      openModal({
+        title,
+        body: form,
+        onClose: () => finish({}),
+        actions: [
+          { label: 'Deixar para depois', className: 'btn-ghost', onClick: () => { finish({}); closeModal(); } },
+          { label: 'Aplicar', className: 'btn-primary', icon: 'check', onClick: apply },
+        ],
+      });
+    });
+  }
+
+  /* ---------- Menu de ações flutuante ---------- */
+  function showMenu(anchor, items) {
+    const menu = $('#ctx-menu');
+    if (!menu.hidden && menu._anchor === anchor) { hideMenu(); return; }
+    menu.innerHTML = '';
+    items.forEach((it) => {
+      if (it === '-') { const sep = document.createElement('div'); sep.className = 'ctx-sep'; menu.appendChild(sep); return; }
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `ctx-item${it.danger ? ' danger' : ''}`;
+      b.setAttribute('role', 'menuitem');
+      b.innerHTML = `${icon(it.icon)}<span>${esc(it.label)}</span>`;
+      b.addEventListener('click', () => { hideMenu(); it.onClick(); });
+      menu.appendChild(b);
+    });
+    menu._anchor = anchor;
+    anchor.setAttribute('aria-expanded', 'true');
+    menu.hidden = false;
+    const r = anchor.getBoundingClientRect();
+    const w = menu.offsetWidth;
+    const h = menu.offsetHeight;
+    let left = r.right + window.scrollX - w;
+    left = Math.max(window.scrollX + 8, Math.min(left, window.scrollX + window.innerWidth - w - 8));
+    let top = r.bottom + window.scrollY + 6;
+    if (r.bottom + h + 12 > window.innerHeight && r.top > h + 12) top = r.top + window.scrollY - h - 6;
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+    const first = menu.querySelector('.ctx-item');
+    if (first) first.focus({ preventScroll: true });
+  }
+
+  function hideMenu() {
+    const menu = $('#ctx-menu');
+    if (!menu || menu.hidden) return;
+    if (menu._anchor) menu._anchor.setAttribute('aria-expanded', 'false');
+    menu.hidden = true;
+    menu.innerHTML = '';
+    menu._anchor = null;
+  }
+
   /* ======================================================================
      FEEDBACK VISUAL: toasts, loading, modal, confirmação
      ====================================================================== */
@@ -228,6 +379,7 @@
     modal.hidden = false;
     document.body.classList.add('no-scroll');
     hidePopover();
+    hideMenu();
 
     requestAnimationFrame(() => {
       const target = modal.querySelector('[data-autofocus]') || foot.querySelector('.btn-primary, .btn-danger') || foot.querySelector('button');
@@ -337,6 +489,9 @@
     if (!err) return 'Erro desconhecido.';
     const code = err.code || '';
     const msg = err.message || String(err);
+    if (code === 'PGRST204' || /Could not find the '.+' column|column .+ does not exist/i.test(msg)) {
+      return MIGRATION_MSG;
+    }
     if (code === '42P01' || code === 'PGRST205' || /does not exist|Could not find the table/i.test(msg)) {
       return 'Tabela não encontrada no banco. Execute o script schema.sql no SQL Editor do Supabase.';
     }
@@ -589,7 +744,9 @@
     aiUndoStack.length = 0;
     closeModal(true);
     hidePopover();
+    hideMenu();
     closeDrawer();
+    if (document.body.classList.contains('editor-focus')) setEditorFocus(false);
     resetRelForm({ keepDraft: true });
     resetModForm();
     closeNormaForm();
@@ -613,6 +770,8 @@
     lsSet('last-section', name);
     closeDrawer();
     hidePopover();
+    hideMenu();
+    if (name !== 'rel-form' && document.body.classList.contains('editor-focus')) setEditorFocus(false);
     window.scrollTo({ top: 0 });
 
     if (skipRefresh || !state.user) return;
@@ -1000,6 +1159,45 @@
   function updateCounter() {
     const text = $('#rel-corpo').value;
     $('#rel-counter').textContent = `${plural(text.length, 'caractere', 'caracteres')} · ${plural(countWords(text), 'palavra', 'palavras')}`;
+    updatePhBar();
+  }
+
+  function relPlaceholders() {
+    return findPlaceholders(`${$('#rel-titulo').value}\n${$('#rel-corpo').value}`);
+  }
+
+  function updatePhBar() {
+    const names = relPlaceholders();
+    $('#rel-ph-bar').hidden = names.length === 0;
+    if (names.length) {
+      $('#rel-ph-text').textContent = `${plural(names.length, 'campo a preencher', 'campos a preencher')}: ${truncate(names.join(', '), 90)}`;
+    }
+  }
+
+  async function fillRelPlaceholders() {
+    const names = relPlaceholders();
+    if (!names.length) { toast('Não há campos {{ }} a preencher.', 'info'); return; }
+    const values = await placeholderDialog(names);
+    if (!Object.keys(values).length) return;
+    const tituloEl = $('#rel-titulo');
+    const corpo = $('#rel-corpo');
+    tituloEl.value = fillPlaceholders(tituloEl.value, values);
+    const novo = fillPlaceholders(corpo.value, values);
+    if (novo !== corpo.value) applyAIReplacement(corpo, 0, corpo.value.length, corpo.value, novo);
+    updateCounter();
+    saveDraft();
+    const restantes = relPlaceholders().length;
+    toast(restantes ? `Campos preenchidos. Ainda restam ${restantes}.` : 'Todos os campos foram preenchidos.', 'success');
+  }
+
+  function setEditorFocus(on) {
+    document.body.classList.toggle('editor-focus', on);
+    const btn = $('#rel-focus');
+    btn.setAttribute('aria-pressed', String(on));
+    btn.innerHTML = on
+      ? `${icon('minimize')}<span>Sair da tela cheia</span>`
+      : `${icon('maximize')}<span>Tela cheia</span>`;
+    if (on) $('#rel-corpo').focus();
   }
 
   function syncQuickChips() {
@@ -1092,6 +1290,16 @@
       errors[0][0].focus();
       toast('Preencha os campos obrigatórios destacados.', 'warning');
       return;
+    }
+
+    const pendentes = relPlaceholders();
+    if (pendentes.length) {
+      const ok = await confirmDialog({
+        title: 'Há campos não preenchidos',
+        message: `O texto ainda tem ${plural(pendentes.length, 'campo', 'campos')} entre {{ }}: ${truncate(pendentes.join(', '), 160)}.\n\nDeseja salvar mesmo assim?`,
+        confirmText: 'Salvar mesmo assim',
+      });
+      if (!ok) return;
     }
 
     await withLoading($('#rel-save'), async () => {
@@ -1213,14 +1421,26 @@
     filterSel.innerHTML = `<option value="">Todos os tipos</option>${tipos.map((t) => `<option value="${esc(t)}">${esc(t)}</option>`).join('')}`;
     filterSel.value = tipos.includes(current) ? current : '';
 
+    const natSel = $('#rel-filter-natureza');
+    const natCurrent = natSel.value;
+    const naturezas = localeSort(uniqueCI(state.relatorios.map((r) => r.natureza)));
+    natSel.innerHTML = `<option value="">Todas as naturezas</option>${naturezas.map((t) => `<option value="${esc(t)}">${esc(t)}</option>`).join('')}`;
+    natSel.value = naturezas.includes(natCurrent) ? natCurrent : '';
+
     const tipoFilter = filterSel.value;
+    const natFilter = natSel.value;
     const terms = norm($('#rel-search').value.trim()).split(/\s+/).filter(Boolean);
     const list = state.relatorios.filter((r) => {
       if (tipoFilter && norm(r.tipo_relatorio) !== norm(tipoFilter)) return false;
+      if (natFilter && norm(r.natureza) !== norm(natFilter)) return false;
       if (!terms.length) return true;
       const hay = relHaystack(r);
       return terms.every((t) => hay.includes(t));
     });
+    const sort = $('#rel-sort').value;
+    if (sort === 'antigos') list.sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+    else if (sort === 'titulo') list.sort((a, b) => String(a.titulo).localeCompare(String(b.titulo), 'pt-BR', { sensitivity: 'base', numeric: true }));
+    else list.sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
 
     const total = state.relatorios.length;
     $('#rel-count').textContent = total === 0
@@ -1261,8 +1481,8 @@
           <div class="item-actions">
             <button type="button" class="btn btn-secondary btn-sm" data-act="view" title="Visualizar">${icon('eye')}<span>Visualizar</span></button>
             <button type="button" class="btn btn-secondary btn-sm" data-act="edit" title="Editar">${icon('edit')}<span>Editar</span></button>
-            <button type="button" class="btn btn-secondary btn-sm" data-act="txt" title="Baixar em .TXT">${icon('download')}<span>.TXT</span></button>
-            <button type="button" class="btn btn-danger-ghost btn-sm" data-act="del" title="Excluir">${icon('trash')}<span>Excluir</span></button>
+            <button type="button" class="btn btn-secondary btn-sm" data-act="download" title="Baixar" aria-haspopup="menu" aria-expanded="false">${icon('download')}<span>Baixar</span></button>
+            <button type="button" class="btn btn-ghost btn-sm" data-act="more" title="Mais ações" aria-label="Mais ações" aria-haspopup="menu" aria-expanded="false">${icon('more')}</button>
           </div>
         </article>`;
     }).join('');
@@ -1284,6 +1504,8 @@
       body,
       actions: [
         { label: 'Fechar', className: 'btn-ghost', onClick: () => closeModal() },
+        { label: 'Imprimir / PDF', className: 'btn-secondary', icon: 'printer', onClick: () => printModal() },
+        { label: 'Word', className: 'btn-secondary', icon: 'word', onClick: () => downloadRtf(r) },
         {
           label: 'Copiar Texto',
           className: 'btn-primary',
@@ -1318,16 +1540,116 @@
       r.conteudo || '',
     ];
     const texto = linhas.join('\n').replace(/\r?\n/g, '\r\n');
-    const blob = new Blob(['﻿', texto], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${slugify(r.titulo)}.txt`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1500);
-    toast(`Download iniciado: ${a.download}`, 'success');
+    const nome = `${slugify(r.titulo)}.txt`;
+    downloadBlob(['\uFEFF', texto], 'text/plain;charset=utf-8', nome);
+    toast(`Download iniciado: ${nome}`, 'success');
+  }
+
+  /** Gera um .RTF (abre direto no Word) com título, metadados e texto justificado. */
+  function downloadRtf(r) {
+    const meta = [
+      `Natureza: ${r.natureza || '—'}`,
+      `Tipo de relatório: ${r.tipo_relatorio || '—'}`,
+      `Atualizado em: ${fmtDateTime(r.updated_at)}`,
+    ].join('\n');
+    const rtf = [
+      '{\\rtf1\\ansi\\ansicpg1252\\deff0\\uc1',
+      '{\\fonttbl{\\f0\\fswiss\\fcharset0 Arial;}}',
+      '\\paperw11906\\paperh16838\\margl1701\\margr1134\\margt1701\\margb1134',
+      `{\\pard\\qc\\sa240\\b\\fs28 ${rtfEscape(r.titulo)}\\par}`,
+      `{\\pard\\sa240\\fs20 ${rtfEscape(meta)}\\par}`,
+      `{\\pard\\qj\\sa120\\sl360\\slmult1\\fs24 ${rtfEscape(r.conteudo || '')}\\par}`,
+      '}',
+    ].join('\n');
+    const nome = `${slugify(r.titulo)}.rtf`;
+    downloadBlob([rtf], 'application/rtf', nome);
+    toast(`Download iniciado: ${nome} (abre no Word)`, 'success');
+  }
+
+  function printModal() {
+    document.body.classList.add('print-modal');
+    const done = () => { document.body.classList.remove('print-modal'); window.removeEventListener('afterprint', done); };
+    window.addEventListener('afterprint', done);
+    window.print();
+    setTimeout(done, 1500);
+  }
+
+  async function duplicateRelatorio(r) {
+    if (relFormDirty()) {
+      const ok = await confirmDialog({
+        title: 'Substituir o formulário?',
+        message: 'O formulário de cadastro contém alterações não salvas, que serão substituídas pela cópia.',
+        confirmText: 'Continuar',
+      });
+      if (!ok) return;
+    }
+    clearUndoFor($('#rel-corpo'));
+    setRelForm({ titulo: `${r.titulo} (cópia)`, natureza: r.natureza, tipo_relatorio: r.tipo_relatorio, conteudo: r.conteudo }, null);
+    state.relSnapshot = EMPTY_REL;
+    saveDraft();
+    showSection('rel-form');
+    $('#rel-titulo').focus();
+    toast('Cópia criada no formulário. Ajuste o que precisar e clique em Salvar.', 'info', 5500);
+  }
+
+  /** Linha toda em MAIÚSCULAS (como os títulos gerados por "Usar Modelo") vira título de seção. */
+  function isHeadingLine(line) {
+    const t = line.trim();
+    if (t.length < 3 || t.length > 100) return false;
+    if (!/[A-Za-zÀ-ÿ]/.test(t)) return false;
+    return t === t.toLocaleUpperCase('pt-BR') && t !== t.toLocaleLowerCase('pt-BR');
+  }
+
+  function textoParaSecoes(texto) {
+    const secoes = [];
+    let atual = null;
+    normalizeNewlines(texto).split('\n').forEach((line) => {
+      if (isHeadingLine(line)) {
+        atual = { titulo_secao: line.trim(), linhas: [] };
+        secoes.push(atual);
+      } else {
+        if (!atual) { atual = { titulo_secao: 'Texto', linhas: [] }; secoes.push(atual); }
+        atual.linhas.push(line);
+      }
+    });
+    return secoes
+      .map((x) => ({ titulo_secao: x.titulo_secao, conteudo_padrao: x.linhas.join('\n').replace(/^\s*\n|\s+$/g, '') }))
+      .filter((x, i, arr) => !(x.titulo_secao === 'Texto' && !x.conteudo_padrao && arr.length > 1));
+  }
+
+  async function relatorioParaModelo(r) {
+    if (modFormDirty()) {
+      const ok = await confirmDialog({
+        title: 'Substituir o formulário de modelo?',
+        message: 'O formulário de modelo contém alterações não salvas, que serão substituídas.',
+        confirmText: 'Continuar',
+      });
+      if (!ok) return;
+    }
+    const secoes = textoParaSecoes(r.conteudo || '');
+    setModForm({ titulo: r.titulo, categoria: r.tipo_relatorio || 'Outro', secoes: secoes.length ? secoes : [{ titulo_secao: 'Texto', conteudo_padrao: '' }] }, null);
+    state.modSnapshot = EMPTY_MOD;
+    showSection('mod-form');
+    $('#mod-titulo').focus();
+    toast(`Modelo montado com ${plural(secoes.length, 'seção', 'seções')}. Revise e clique em “Salvar Modelo”.`, 'info', 6000);
+  }
+
+  function relatorioMenu(btn, r) {
+    if (btn.dataset.act === 'download') {
+      showMenu(btn, [
+        { label: 'Word (.RTF)', icon: 'word', onClick: () => downloadRtf(r) },
+        { label: 'Texto (.TXT)', icon: 'files', onClick: () => downloadTxt(r) },
+        { label: 'Imprimir / salvar PDF', icon: 'printer', onClick: () => { viewRelatorio(r); setTimeout(printModal, 250); } },
+      ]);
+      return;
+    }
+    showMenu(btn, [
+      { label: 'Copiar texto', icon: 'copy', onClick: async () => toast(await copyText(r.conteudo || '') ? 'Texto copiado.' : 'Não foi possível copiar.', 'success') },
+      { label: 'Duplicar', icon: 'duplicate', onClick: () => duplicateRelatorio(r) },
+      { label: 'Salvar como modelo', icon: 'template-plus', onClick: () => relatorioParaModelo(r) },
+      '-',
+      { label: 'Excluir', icon: 'trash', danger: true, onClick: () => deleteRelatorio(r) },
+    ]);
   }
 
   async function editRelatorio(r) {
@@ -1397,6 +1719,7 @@
       <div class="secao-ai">
         <button type="button" class="btn btn-secondary btn-sm keep-focus" data-sec="spell" title="Corrige o trecho selecionado ou todo o conteúdo da seção">${icon('spell')}<span>Corrigir Ortografia</span></button>
         <button type="button" class="btn btn-accent btn-sm keep-focus" data-sec="rewrite" title="Selecione um trecho e receba 3 variações">${icon('sparkles')}<span>Reescrever com IA</span></button>
+        <button type="button" class="btn btn-ghost btn-sm keep-focus" data-sec="field" title="Inserir um campo {{ }} na posição do cursor">${icon('braces')}<span>Inserir campo</span></button>
       </div>`;
 
     el.querySelector('.sec-titulo').value = data.titulo_secao || '';
@@ -1433,6 +1756,7 @@
   function modFormData() {
     return {
       titulo: $('#mod-titulo').value.trim(),
+      categoria: $('#mod-categoria').value.trim(),
       secoes: $$('#mod-secoes .secao').map((el) => ({
         titulo_secao: el.querySelector('.sec-titulo').value.trim(),
         conteudo_padrao: el.querySelector('.sec-conteudo').value,
@@ -1443,15 +1767,18 @@
   function serializeMod(d) {
     return JSON.stringify([
       String(d.titulo || '').trim(),
+      String(d.categoria || '').trim(),
       (d.secoes || []).map((s) => [String(s.titulo_secao || '').trim(), String(s.conteudo_padrao || '')]),
     ]);
   }
-  const EMPTY_MOD = serializeMod({ titulo: '', secoes: [] });
+  const EMPTY_MOD = serializeMod({ titulo: '', categoria: '', secoes: [] });
 
   function modFormDirty() { return serializeMod(modFormData()) !== state.modSnapshot; }
 
   function setModForm(data, editingId) {
     $('#mod-titulo').value = data.titulo || '';
+    $('#mod-categoria').value = data.categoria || '';
+    syncCatChips();
     $('#mod-secoes').innerHTML = '';
     (Array.isArray(data.secoes) ? data.secoes : []).forEach((s) => addSecao(s, { focus: false }));
     renumberSecoes();
@@ -1463,8 +1790,124 @@
   }
 
   function resetModForm() {
-    setModForm({ titulo: '', secoes: [] }, null);
+    setModForm({ titulo: '', categoria: '', secoes: [] }, null);
     state.modSnapshot = EMPTY_MOD;
+  }
+
+  function categoriaDe(m) { return String((m && m.categoria) || '').trim() || 'Outro'; }
+
+  function categoriasEmUso() {
+    return localeSort(uniqueCI(state.modelos.map(categoriaDe)));
+  }
+
+  function refreshCategoriaList() {
+    const todas = localeSort(uniqueCI([...CATEGORIAS_PADRAO, ...categoriasEmUso()]));
+    $('#categoria-list').innerHTML = todas.map((c) => `<option value="${esc(c)}"></option>`).join('');
+    const chips = uniqueCI([...CATEGORIAS_DESTAQUE, ...categoriasEmUso()]).slice(0, 16);
+    $('#mod-cat-chips').innerHTML = chips.map((c) => `<button type="button" class="chip" data-cat="${esc(c)}">${esc(c)}</button>`).join('');
+    syncCatChips();
+  }
+
+  function syncCatChips() {
+    const cur = norm($('#mod-categoria').value.trim());
+    $$('#mod-cat-chips .chip').forEach((c) => {
+      const on = !!cur && norm(c.dataset.cat) === cur;
+      c.classList.toggle('active', on);
+      c.setAttribute('aria-pressed', String(on));
+    });
+  }
+
+  async function insertFieldInto(ta) {
+    const sel = ta._sel || { start: ta.value.length, end: ta.value.length };
+    const nome = await promptDialog({
+      title: 'Inserir campo preenchível',
+      label: 'Nome do campo (ex.: nome do envolvido, local, placa)',
+      placeholder: 'nome do campo',
+      confirmText: 'Inserir',
+      maxLength: 60,
+      validate: (v) => (!v ? 'Informe o nome do campo.' : /[{}]/.test(v) ? 'Não use chaves no nome.' : null),
+    });
+    if (!nome) return;
+    const marcador = `{{${nome}}}`;
+    ta.focus();
+    ta.setRangeText(marcador, sel.start, sel.end, 'end');
+    ta._sel = { start: ta.selectionStart, end: ta.selectionEnd };
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    toast(`Campo ${marcador} inserido.`, 'success', 2500);
+  }
+
+  /* ---------- Galeria de modelos prontos ---------- */
+  function openGaleria() {
+    const prontos = Array.isArray(window.MODELOS_PRONTOS) ? window.MODELOS_PRONTOS : [];
+    if (!prontos.length) { toast('A galeria de modelos não foi carregada.', 'error'); return; }
+    const cats = uniqueCI(prontos.map((t) => t.categoria));
+    const wrap = document.createElement('div');
+    wrap.innerHTML = `
+      <div class="gal-toolbar" role="group" aria-label="Filtrar por categoria">
+        <button type="button" class="chip active" data-gal-cat="">Todos</button>
+        ${cats.map((c) => `<button type="button" class="chip" data-gal-cat="${esc(c)}">${esc(c)}</button>`).join('')}
+      </div>
+      <div class="gal-grid">
+        ${prontos.map((t) => `
+          <article class="gal-card" data-gal-id="${esc(t.id)}" data-gal-cat-of="${esc(t.categoria)}">
+            <span class="badge badge-accent" style="align-self:flex-start">${esc(t.categoria)}</span>
+            <h4>${esc(t.titulo)}</h4>
+            <p>${esc(t.descricao)}</p>
+            <p class="gal-secs">${esc(t.secoes.map((x) => x.titulo_secao).join(' · '))}</p>
+            <button type="button" class="btn btn-primary btn-sm" data-gal-use="${esc(t.id)}">${icon('arrow-right')}<span>Usar como base</span></button>
+          </article>`).join('')}
+      </div>
+      <p class="gal-note">Os modelos prontos são pontos de partida genéricos. Ao escolher um, ele abre em “Cadastrar Modelo” para você ajustar aos padrões da sua unidade e salvar.</p>`;
+
+    wrap.addEventListener('click', (e) => {
+      const chip = e.target.closest('[data-gal-cat]');
+      if (chip) {
+        $$('[data-gal-cat]', wrap).forEach((c) => c.classList.toggle('active', c === chip));
+        const cat = chip.dataset.galCat;
+        $$('.gal-card', wrap).forEach((card) => { card.hidden = !!cat && card.dataset.galCatOf !== cat; });
+        return;
+      }
+      const use = e.target.closest('[data-gal-use]');
+      if (use) {
+        const t = prontos.find((x) => x.id === use.dataset.galUse);
+        closeModal(true);
+        if (t) carregarModeloPronto(t);
+      }
+    });
+
+    openModal({ title: 'Modelos prontos', size: 'lg', body: wrap, actions: [{ label: 'Fechar', className: 'btn-ghost', onClick: () => closeModal() }] });
+  }
+
+  async function carregarModeloPronto(t) {
+    if (modFormDirty()) {
+      const ok = await confirmDialog({
+        title: 'Substituir o formulário de modelo?',
+        message: 'O formulário de modelo contém alterações não salvas, que serão substituídas pelo modelo pronto.',
+        confirmText: 'Continuar',
+      });
+      if (!ok) return;
+    }
+    setModForm({ titulo: t.titulo, categoria: t.categoria, secoes: t.secoes.map((x) => ({ ...x })) }, null);
+    state.modSnapshot = EMPTY_MOD;
+    showSection('mod-form');
+    $('#mod-titulo').focus();
+    toast('Modelo pronto carregado. Ajuste as seções e clique em “Salvar Modelo”.', 'info', 6000);
+  }
+
+  async function duplicateModelo(m) {
+    if (modFormDirty()) {
+      const ok = await confirmDialog({
+        title: 'Substituir o formulário de modelo?',
+        message: 'O formulário de modelo contém alterações não salvas, que serão substituídas pela cópia.',
+        confirmText: 'Continuar',
+      });
+      if (!ok) return;
+    }
+    setModForm({ titulo: `${m.titulo} (cópia)`, categoria: categoriaDe(m), secoes: m.secoes.map((x) => ({ ...x })) }, null);
+    state.modSnapshot = EMPTY_MOD;
+    showSection('mod-form');
+    $('#mod-titulo').focus();
+    toast('Cópia do modelo criada. Ajuste e clique em “Salvar Modelo”.', 'info', 5500);
   }
 
   function updateModMode() {
@@ -1513,6 +1956,8 @@
       aiCorrect(secEl.querySelector('.sec-conteudo'), btn);
     } else if (act === 'rewrite') {
       aiRewrite(secEl.querySelector('.sec-conteudo'), btn);
+    } else if (act === 'field') {
+      insertFieldInto(secEl.querySelector('.sec-conteudo'));
     }
   }
 
@@ -1528,6 +1973,10 @@
 
     let firstInvalid = null;
     if (!d.titulo) { setFieldError($('#mod-titulo'), 'Informe o título do modelo.'); firstInvalid = $('#mod-titulo'); }
+    if (!d.categoria) {
+      setFieldError($('#mod-categoria'), 'Escolha ou digite a categoria (ex.: REDS, Ofício, Aula).');
+      if (!firstInvalid) firstInvalid = $('#mod-categoria');
+    }
     if (d.secoes.length === 0) {
       toast('Adicione ao menos uma seção ao modelo.', 'warning');
       if (!firstInvalid) { $('#mod-add-secao').focus(); return; }
@@ -1548,7 +1997,7 @@
     await withLoading($('#mod-save'), async () => {
       try {
         let saved;
-        const payload = { titulo: d.titulo, secoes: d.secoes };
+        const payload = { titulo: d.titulo, categoria: d.categoria, secoes: d.secoes };
         if (state.editingModId) {
           const { data, error } = await sb.from('modelos').update(payload).eq('id', state.editingModId).select().single();
           if (error) throw error;
@@ -1567,6 +2016,7 @@
         state.modSnapshot = serializeMod(modFormData());
         updateModMode();
         renderModelos();
+        refreshCategoriaList();
       } catch (err) {
         toast(dbErrorMessage(err), 'error', 6000);
       }
@@ -1604,16 +2054,28 @@
     state.loaded.modelos = true;
     renderModelos();
     updateModMode();
+    refreshCategoriaList();
   }
 
   function renderModelos() {
     updateNavCounts();
     if (!state.loaded.modelos) return;
 
+    const catSel = $('#mod-filter-cat');
+    const catCurrent = catSel.value;
+    const cats = categoriasEmUso();
+    catSel.innerHTML = `<option value="">Todas as categorias</option>${cats.map((c) => {
+      const n = state.modelos.filter((m) => norm(categoriaDe(m)) === norm(c)).length;
+      return `<option value="${esc(c)}">${esc(c)} (${n})</option>`;
+    }).join('')}`;
+    catSel.value = cats.includes(catCurrent) ? catCurrent : '';
+    const catFilter = catSel.value;
+
     const terms = norm($('#mod-search').value.trim()).split(/\s+/).filter(Boolean);
     const list = state.modelos.filter((m) => {
+      if (catFilter && norm(categoriaDe(m)) !== norm(catFilter)) return false;
       if (!terms.length) return true;
-      const hay = norm([m.titulo, ...m.secoes.map((s) => s.titulo_secao)].join(' \n '));
+      const hay = norm([m.titulo, categoriaDe(m), ...m.secoes.map((s) => s.titulo_secao)].join(' \n '));
       return terms.every((t) => hay.includes(t));
     });
 
@@ -1628,8 +2090,11 @@
         <div class="empty-state">
           ${icon('template')}
           <h3>Nenhum modelo ainda</h3>
-          <p>Crie modelos com seções padronizadas para agilizar seus relatórios.</p>
-          <button type="button" class="btn btn-primary" data-goto="mod-form">${icon('plus')}<span>Cadastrar Modelo</span></button>
+          <p>Crie modelos com seções padronizadas (REDS, BOS, RAT, ofícios, artigos, aulas…) ou comece por um modelo pronto.</p>
+          <div class="actions-group" style="justify-content:center">
+            <button type="button" class="btn btn-secondary" data-open-gallery>${icon('gallery')}<span>Ver modelos prontos</span></button>
+            <button type="button" class="btn btn-primary" data-goto="mod-form">${icon('plus')}<span>Cadastrar Modelo</span></button>
+          </div>
         </div>`;
       return;
     }
@@ -1646,6 +2111,7 @@
         <article class="item-card" data-id="${esc(m.id)}">
           <div class="item-main">
             <h3 class="item-title">${esc(m.titulo)}</h3>
+            <div class="meta"><span class="badge badge-accent">${esc(categoriaDe(m))}</span></div>
             <p class="dates">${plural(n, 'seção', 'seções')} · Atualizado em ${esc(fmtDateTime(m.updated_at || m.created_at))}</p>
             ${n ? `<div class="chips">${shown.map((s) => `<span class="chip-static" title="${esc(s.titulo_secao)}">${esc(s.titulo_secao || '(sem título)')}</span>`).join('')}${rest > 0 ? `<span class="chip-static">+${rest}</span>` : ''}</div>` : ''}
           </div>
@@ -1653,7 +2119,7 @@
             <button type="button" class="btn btn-primary btn-sm" data-act="use" title="Usar este modelo em um novo relatório">${icon('arrow-right')}<span>Usar Modelo</span></button>
             <button type="button" class="btn btn-secondary btn-sm" data-act="view" title="Visualizar">${icon('eye')}<span>Visualizar</span></button>
             <button type="button" class="btn btn-secondary btn-sm" data-act="edit" title="Editar">${icon('edit')}<span>Editar</span></button>
-            <button type="button" class="btn btn-danger-ghost btn-sm" data-act="del" title="Excluir">${icon('trash')}<span>Excluir</span></button>
+            <button type="button" class="btn btn-ghost btn-sm" data-act="more" title="Mais ações" aria-label="Mais ações" aria-haspopup="menu" aria-expanded="false">${icon('more')}</button>
           </div>
         </article>`;
     }).join('');
@@ -1671,7 +2137,7 @@
     openModal({
       title: m.titulo,
       size: 'lg',
-      body,
+      body: `<div class="meta" style="margin-bottom:6px"><span class="badge badge-accent">${esc(categoriaDe(m))}</span></div>${body}`,
       actions: [
         { label: 'Fechar', className: 'btn-ghost', onClick: () => closeModal() },
         { label: 'Usar Modelo', className: 'btn-primary', icon: 'arrow-right', onClick: () => { closeModal(true); usarModelo(m); } },
@@ -1722,22 +2188,39 @@
       if (!ok) return;
     }
 
-    const corpo = m.secoes
+    let corpo = m.secoes
       .map((s) => {
         const titulo = String(s.titulo_secao || '').trim().toLocaleUpperCase('pt-BR');
         const conteudo = String(s.conteudo_padrao || '').replace(/\s+$/, '');
         return `${titulo}\n${conteudo}`;
       })
       .join('\n\n');
+    let titulo = m.titulo;
+
+    // Campos {{ }}: pergunta os valores antes de montar o relatório
+    const campos = findPlaceholders(`${titulo}\n${corpo}`);
+    if (campos.length) {
+      const values = await placeholderDialog(campos, { title: `Preencher campos — ${truncate(m.titulo, 60)}` });
+      corpo = fillPlaceholders(corpo, values);
+      titulo = fillPlaceholders(titulo, values);
+    }
+
+    // A categoria do modelo sugere o Tipo de Relatório; a Natureza fica para o usuário
+    const categoria = categoriaDe(m);
+    const tipoSugerido = categoria !== 'Outro' ? categoria : '';
 
     clearUndoFor($('#rel-corpo'));
-    setRelForm({ titulo: m.titulo, natureza: '', tipo_relatorio: '', conteudo: corpo }, null);
+    setRelForm({ titulo, natureza: '', tipo_relatorio: tipoSugerido, conteudo: corpo }, null);
     state.relSnapshot = EMPTY_REL; // conta como conteúdo novo (gera rascunho)
     addAttention();
     saveDraft();
     showSection('rel-form');
     $('#rel-natureza').focus();
-    toast('Modelo aplicado. Preencha “Natureza” e “Tipo de Relatório” antes de salvar.', 'info', 6000);
+    const pend = relPlaceholders().length;
+    toast(
+      `Modelo aplicado. Preencha ${tipoSugerido ? '“Natureza”' : '“Natureza” e “Tipo de Relatório”'} antes de salvar${pend ? ` (${plural(pend, 'campo', 'campos')} {{ }} pendentes)` : ''}.`,
+      'info', 6500
+    );
   }
 
   /* ======================================================================
@@ -1753,6 +2236,19 @@
     return st === 'revogada'
       ? `<span class="badge badge-danger badge-status">${icon('x')}Revogada</span>`
       : `<span class="badge badge-success badge-status">${icon('check')}Em Vigor</span>`;
+  }
+
+  /** Aviso para normas em vigor cuja data de fim está próxima (até 30 dias). */
+  function venceBadge(n, st) {
+    if (st !== 'vigor' || !n.data_fim) return '';
+    const dias = daysFromToday(n.data_fim);
+    if (dias === null || dias < 0 || dias > 30) return '';
+    const txt = dias === 0 ? 'Vence hoje' : `Vence em ${plural(dias, 'dia', 'dias')}`;
+    return `<span class="badge badge-warning vence">${icon('alert')}${txt}</span>`;
+  }
+
+  function referenciaNorma(n) {
+    return [`${n.tipo} ${n.numero}`, n.assunto, n.link].filter(Boolean).join(' — ');
   }
 
   function vigenciaText(n) {
@@ -1993,6 +2489,13 @@
       return terms.every((t) => hay.includes(t));
     });
 
+    const sort = $('#norma-sort').value;
+    const cmp = (a, b) => String(a || '').localeCompare(String(b || ''), 'pt-BR', { sensitivity: 'base', numeric: true });
+    if (sort === 'tipo') list.sort((a, b) => cmp(a.n.tipo, b.n.tipo) || cmp(a.n.numero, b.n.numero));
+    else if (sort === 'vigencia') list.sort((a, b) => cmp(b.n.data_inicio || '', a.n.data_inicio || '') || cmp(b.n.created_at, a.n.created_at));
+    else if (sort === 'situacao') list.sort((a, b) => cmp(b.st, a.st) || cmp(a.n.tipo, b.n.tipo) || cmp(a.n.numero, b.n.numero));
+    else list.sort((a, b) => cmp(b.n.created_at, a.n.created_at));
+
     const total = state.normas.length;
     const vigor = enriched.filter((x) => x.st === 'vigor').length;
     $('#norma-count').textContent = total === 0
@@ -2025,8 +2528,10 @@
           <h4>${esc(n.numero)}</h4>
           <p class="assunto">${esc(n.assunto)}</p>
           <p class="vig">${esc(vigenciaText(n))}${n.revogada_manual ? ' · <span class="manual-tag">Revogada manualmente</span>' : ''}</p>
+          ${venceBadge(n, st)}
           <div class="card-actions">
             ${linkButton(n, false)}
+            <button type="button" class="btn btn-secondary btn-sm" data-act="copy" title="Copiar referência (tipo, número, assunto e link)">${icon('copy')}<span>Copiar</span></button>
             <button type="button" class="btn btn-secondary btn-sm" data-act="edit">${icon('edit')}<span>Editar</span></button>
             <button type="button" class="btn btn-danger-ghost btn-sm" data-act="del">${icon('trash')}<span>Excluir</span></button>
           </div>
@@ -2037,25 +2542,26 @@
           <table class="table">
             <thead>
               <tr>
-                <th scope="col">Tipo</th>
-                <th scope="col">Número</th>
-                <th scope="col">Assunto</th>
-                <th scope="col">Vigência</th>
-                <th scope="col">Situação</th>
-                <th scope="col" class="ta-right">Ações</th>
+                <th scope="col" class="col-tipo">Tipo</th>
+                <th scope="col" class="col-num">Número</th>
+                <th scope="col" class="col-assunto">Assunto</th>
+                <th scope="col" class="col-vig">Vigência</th>
+                <th scope="col" class="col-sit">Situação</th>
+                <th scope="col" class="col-acoes ta-right">Ações</th>
               </tr>
             </thead>
             <tbody>
               ${list.map(({ n, st }) => `
                 <tr data-id="${esc(n.id)}">
-                  <td data-label="Tipo">${esc(n.tipo)}</td>
+                  <td data-label="Tipo" class="col-tipo">${esc(n.tipo)}</td>
                   <td data-label="Número" class="col-num">${esc(n.numero)}</td>
                   <td data-label="Assunto" class="col-assunto">${esc(n.assunto)}</td>
                   <td data-label="Vigência" class="col-vig">${esc(vigenciaText(n))}${n.revogada_manual ? '<br><span class="manual-tag">Revogada manualmente</span>' : ''}</td>
-                  <td data-label="Situação">${statusBadge(st)}</td>
-                  <td data-label="Ações" class="ta-right">
+                  <td data-label="Situação" class="col-sit">${statusBadge(st)}${venceBadge(n, st)}</td>
+                  <td data-label="Ações" class="col-acoes ta-right">
                     <div class="row-actions">
                       ${linkButton(n, true)}
+                      <button type="button" class="btn-icon sm" data-act="copy" title="Copiar referência" aria-label="Copiar referência de ${esc(n.tipo)} ${esc(n.numero)}">${icon('copy')}</button>
                       <button type="button" class="btn-icon sm" data-act="edit" title="Editar" aria-label="Editar ${esc(n.tipo)} ${esc(n.numero)}">${icon('edit')}</button>
                       <button type="button" class="btn-icon sm danger" data-act="del" title="Excluir" aria-label="Excluir ${esc(n.tipo)} ${esc(n.numero)}">${icon('trash')}</button>
                     </div>
@@ -2083,6 +2589,15 @@
       if (e.target.closest('.keep-focus')) e.preventDefault();
     });
 
+    // Fecha o menu de ações ao clicar fora
+    document.addEventListener('mousedown', (e) => {
+      const menu = $('#ctx-menu');
+      if (menu.hidden || menu.contains(e.target)) return;
+      if (menu._anchor && menu._anchor.contains(e.target)) return;
+      hideMenu();
+    });
+    window.addEventListener('scroll', () => hideMenu(), { passive: true });
+
     // Fecha o popover ao clicar fora
     document.addEventListener('mousedown', (e) => {
       const pop = $('#ai-popover');
@@ -2102,8 +2617,11 @@
 
       if (e.key === 'Escape') {
         const pop = $('#ai-popover');
+        const menu = $('#ctx-menu');
+        if (!menu.hidden) { const a = menu._anchor; hideMenu(); if (a) a.focus(); e.preventDefault(); return; }
         if (!pop.hidden) { hidePopover(); e.preventDefault(); return; }
         if (!modal.hidden) { closeModal(); e.preventDefault(); return; }
+        if (document.body.classList.contains('editor-focus')) { setEditorFocus(false); e.preventDefault(); return; }
         if (document.body.classList.contains('drawer-open')) { closeDrawer(); $('#menu-btn').focus(); return; }
       }
 
@@ -2178,6 +2696,7 @@
         else newRelatorio();
       }
       if (e.target.closest('[data-norma-new]')) openNormaForm();
+      if (e.target.closest('[data-open-gallery]')) openGaleria();
     });
 
     /* ---------- Relatório ---------- */
@@ -2193,7 +2712,10 @@
         const f = e.target.closest('.field');
         if (f) f.classList.remove('attention');
       }
-      if (e.target.id === 'rel-titulo' && state.editingRelId) $('#rel-edit-name').textContent = e.target.value;
+      if (e.target.id === 'rel-titulo') {
+        if (state.editingRelId) $('#rel-edit-name').textContent = e.target.value;
+        updatePhBar();
+      }
       saveDraft();
     });
 
@@ -2214,12 +2736,17 @@
     $('#rel-rewrite').addEventListener('click', (e) => aiRewrite(corpo, e.currentTarget));
     $('#rel-undo').addEventListener('click', () => undoLastAI($('#rel-form')));
     $('#rel-clear').addEventListener('click', clearRelForm);
+    $('#rel-ph-fill').addEventListener('click', fillRelPlaceholders);
+    $('#rel-focus').addEventListener('click', () => setEditorFocus(!document.body.classList.contains('editor-focus')));
     $('#rel-cancel-edit').addEventListener('click', cancelRelEdit);
 
     /* ---------- Meus Relatórios ---------- */
     $('#rel-new').addEventListener('click', newRelatorio);
     $('#rel-search').addEventListener('input', debounce(renderRelatorios, 150));
     $('#rel-filter-tipo').addEventListener('change', renderRelatorios);
+    $('#rel-filter-natureza').addEventListener('change', renderRelatorios);
+    $('#rel-sort').addEventListener('change', () => { lsSet('rel-sort', $('#rel-sort').value); renderRelatorios(); });
+    if (lsGet('rel-sort')) $('#rel-sort').value = lsGet('rel-sort');
     $('#rel-list').addEventListener('click', (e) => {
       const btn = e.target.closest('[data-act]');
       if (!btn) return;
@@ -2229,8 +2756,7 @@
       const act = btn.dataset.act;
       if (act === 'view') viewRelatorio(r);
       else if (act === 'edit') editRelatorio(r);
-      else if (act === 'txt') downloadTxt(r);
-      else if (act === 'del') deleteRelatorio(r);
+      else if (act === 'download' || act === 'more') relatorioMenu(btn, r);
     });
 
     /* ---------- Modelo ---------- */
@@ -2240,6 +2766,15 @@
       if (e.target.classList.contains('sec-conteudo')) updateSecCounter(e.target.closest('.secao'));
     });
     $('#mod-add-secao').addEventListener('click', () => addSecao());
+    $('#mod-cat-chips').addEventListener('click', (e) => {
+      const chip = e.target.closest('[data-cat]');
+      if (!chip) return;
+      $('#mod-categoria').value = chip.dataset.cat;
+      setFieldError($('#mod-categoria'), '');
+      syncCatChips();
+    });
+    $('#mod-categoria').addEventListener('input', syncCatChips);
+    $('#mod-filter-cat').addEventListener('change', renderModelos);
     $('#mod-secoes').addEventListener('click', (e) => {
       const btn = e.target.closest('[data-sec]');
       if (btn && !btn.disabled) handleSecaoAction(btn);
@@ -2267,7 +2802,13 @@
       if (act === 'use') usarModelo(m);
       else if (act === 'view') viewModelo(m);
       else if (act === 'edit') editModelo(m);
-      else if (act === 'del') deleteModelo(m);
+      else if (act === 'more') {
+        showMenu(btn, [
+          { label: 'Duplicar', icon: 'duplicate', onClick: () => duplicateModelo(m) },
+          '-',
+          { label: 'Excluir', icon: 'trash', danger: true, onClick: () => deleteModelo(m) },
+        ]);
+      }
     });
 
     /* ---------- Normas ---------- */
@@ -2295,6 +2836,9 @@
     });
     $('#norma-search').addEventListener('input', debounce(renderNormas, 150));
     $('#norma-filter-status').addEventListener('change', renderNormas);
+    if (lsGet('norma-sort')) $('#norma-sort').value = lsGet('norma-sort');
+    $('#norma-sort').addEventListener('change', () => { lsSet('norma-sort', $('#norma-sort').value); renderNormas(); });
+    refreshCategoriaList();
     $$('.seg-btn[data-layout]').forEach((b) => {
       b.addEventListener('click', () => {
         state.normasLayout = b.dataset.layout;
@@ -2316,6 +2860,9 @@
         openNormaForm(n);
       } else if (btn.dataset.act === 'del') {
         deleteNorma(n);
+      } else if (btn.dataset.act === 'copy') {
+        const ok = await copyText(referenciaNorma(n));
+        toast(ok ? 'Referência copiada.' : 'Não foi possível copiar.', ok ? 'success' : 'error', 2500);
       }
     });
 
